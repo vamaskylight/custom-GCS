@@ -953,12 +953,22 @@ class VideoPipelineMixin:
         On 2026-11-07 the V20's stream ended, VGCS reopened it for a minute and held the last
         good frame all that time, and the operator could not tell it from a live picture: "screen
         froze". The stall recovery above is opt-in and says nothing on the screen.
+
+        The camera's zoom under the gimbal pad is read here too (row B35, 2026-12-21). It was
+        read on a zoom click only, so a V20 that said its zoom later still read "Zoom ?", and
+        the operator could not tell whether a click on the picture would be taken.
         """
+        self._sync_native_video_zoom_label()  # catches its own errors
         age = self._video_picture_age_s()
         if age is None or age < video_stale_notice_s():
             self._hide_video_live_notice()
             return
         self._show_video_live_notice(age)
+
+    def _video_picture_is_live(self) -> bool:
+        """A new frame came within the time the picture takes to say it is not live."""
+        age = self._video_picture_age_s()
+        return age is not None and age < video_stale_notice_s()
 
     def _video_picture_age_s(self) -> float | None:
         """Seconds since the last new frame, or None while there is nothing to say: no preview,

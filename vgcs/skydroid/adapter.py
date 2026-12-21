@@ -4378,7 +4378,12 @@ class SkydroidTopUdpAdapter:
             if zoom is not None:
                 return (f"{name} says its zoom in whole steps only ({zoom}x now), so a click is turned into an "
                         "angle at 1x only. Zoom fully out: press - until the zoom shows 1.0x, then click again.")
-            return (f"{name} has not said its zoom since it last zoomed, so a click cannot be turned into an "
+            # Said in the DOOAF window since 2026-12-21 (row B35): "since it last zoomed" only
+            # when it zoomed, else the client's V20 read as if someone had zoomed it.
+            with self._zoom_lock:
+                moved = self._c20_moved_mono > 0.0
+            since = " since it last zoomed" if moved else ""
+            return (f"{name} has not said its zoom{since}, so a click cannot be turned into an "
                     "angle. Zoom fully out: press - until the zoom shows 1.0x, then click again.")
         if self.zoom_is_lens_pulse():
             if self.lens_at_one():

@@ -130,20 +130,60 @@ class VideoPreviewUiMixin:
     def _video_pick_blocked(self) -> bool:
         """Refuse a video pick the camera cannot convert to an angle honestly.
 
-        True (and a status line for the operator) when the active camera says
-        its field of view is unknown right now - today only a zoomed C14 Pro,
-        whose zoom formula the vendor document leaves blank. A wrong FOV yields
-        a wrong DOOAF coordinate that looks normal, so the click is dropped
-        rather than converted. Every other camera answers "" and is untouched.
+        True when the active camera says its field of view is unknown right
+        now: a zoomed C14 Pro, whose zoom formula the vendor document leaves
+        blank, or a C20 (V20) or TOP lens camera not known to be at 1x. A wrong
+        FOV yields a wrong DOOAF coordinate that looks normal, so the click is
+        dropped rather than converted. Every other camera answers "" and is
+        untouched.
+
+        The reason goes in the DOOAF window and in the log. Until 2026-12-21 it
+        went to the status line only, which is hidden in flight: on the
+        client's V20 every Set TGT and Set HIT click did nothing, with nothing
+        on the screen to say why.
         """
         reason = camera_video_pick_block_reason(getattr(self, "_camera_control", None))
         if not reason:
             return False
+        heading, marks = self._video_pick_refused_heading()
+        print(f"[VGCS:observe] video click refused ({heading}): {reason}")
         try:
             self._set_status(reason)
         except Exception:
             pass
+        show = getattr(self, "_show_dooaf_not_marked", None)
+        if callable(show):  # catches its own errors
+            from vgcs.map.dooaf_popup import video_click_refused_text
+
+            show(video_click_refused_text(heading, reason, marks=marks))
         return True
+
+    def _video_pick_refused_heading(self) -> tuple[str, bool]:
+        """What a refused click on the picture was for, as the window's first line names it,
+        and whether that was a point to mark (else a laser lock or a track to start).
+
+        In the order ``_on_native_video_click`` takes the clicks.
+        """
+        from vgcs.map.dooaf_popup import IMPACT_HEADING, TARGET_HEADING
+        from vgcs.observe.dooaf import DOOAF_ROLE_INTENDED, dooaf_role_display
+
+        role = ""
+        try:
+            if self._dooaf_pick_complete is not None and bool(
+                getattr(self, "_dooaf_pick_from_video", False)
+            ):
+                role = str(getattr(self, "_dooaf_pick_role", "") or "")
+                if role == DOOAF_ROLE_INTENDED or not role:
+                    return TARGET_HEADING, True
+                return dooaf_role_display(role), True
+            if bool(getattr(self, "_lrf_lock_armed", False)):
+                return "Laser lock", False
+            if self._m13_track_mode_active() and not self._m13_track_is_active():
+                return "Track", False
+            role = str(self._current_observe_dooaf_role() or "")
+        except Exception:
+            role = ""  # a click handler never raises: the fall of shot, as the rail's default
+        return (TARGET_HEADING if role == DOOAF_ROLE_INTENDED else IMPACT_HEADING), True
 
     def _on_native_video_click(self, event) -> None:
         try:
@@ -880,8 +920,9 @@ class VideoPreviewUiMixin:
         try:
             # A DZM-step camera (C14 Pro) labels itself by lens + step ("W0",
             # "T85"): its rail level is a counter, and "3.4x" would be a lie.
-            text = camera_zoom_label(getattr(self, "_camera_control", None))
-            lbl.setText(text or _format_video_zoom_label(z))
+            text = camera_zoom_label(getattr(self, "_camera_control", None)) or _format_video_zoom_label(z)
+            if lbl.text() != text:  # asked every second while the picture is on (row B35)
+                lbl.setText(text)
         except Exception:
             pass
 

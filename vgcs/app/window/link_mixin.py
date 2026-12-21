@@ -125,6 +125,21 @@ def skydroid_no_angles_hint(over: str, host: str, port: int) -> str:
     )
 
 
+def _setting_text(value: object) -> str:
+    """A setting's value as text that reads the same however QSettings gave it back
+    (5000, "5000", 5.0, "5", True, "true")."""
+    text = str("" if value is None else value).strip()
+    try:
+        return repr(float(text))
+    except ValueError:
+        return text.lower() if text.lower() in ("true", "false") else text
+
+
+# A Skydroid link whose gimbal gave its angles within this many seconds is kept by an Apply
+# that changed none of its settings (row B35).
+CAMERA_LINK_FRESH_S = 5.0
+
+
 class MainWindowLinkMixin:
     """Extracted from MainWindow — uses host state via self."""
 
@@ -305,14 +320,64 @@ class MainWindowLinkMixin:
                 self._append_log("Video settings applied.")
             except Exception:
                 pass
+            if self._camera_link_kept_on_apply():
+                return
             # Skydroid probe / socket setup off the tail of RTSP teardown (still on GUI thread but
             # after the dialog and decode restart have yielded).
             QTimer.singleShot(80, self._set_runtime_camera_control)
 
         QTimer.singleShot(0, _do)
 
+    def _camera_control_settings_key(self) -> tuple:
+        """What ``_set_runtime_camera_control`` builds the camera's link from (row B35).
+
+        The camera settings, the video addresses (a camera's host can come from them) and the
+        Skydroid profile itself, as an added camera is a file that can change under the same
+        name. Not the PC's gateway, which only a UDP camera's probe asks for.
+        """
+        s = self._settings
+        try:
+            names = sorted(str(k) for k in s.allKeys() if str(k).startswith("camera/"))
+        except AttributeError:  # a settings stand-in that has no allKeys
+            names = []
+        values = tuple((k, _setting_text(s.value(k, ""))) for k in names)
+        video = tuple(str(s.value(k, "") or "").strip() for k in ("video/rtsp_day", "video/rtsp_thermal"))
+        profile = None
+        if str(s.value("camera/provider", "mavlink") or "mavlink").strip().lower() == "skydroid":
+            try:
+                profile = get_profile(str(s.value("camera/skydroid_profile", "c13_default") or "c13_default"))
+            except Exception:
+                profile = None
+        return (values, video, profile)
+
+    def _camera_link_kept_on_apply(self) -> bool:
+        """Keep a Skydroid link that works, when Apply changed none of its settings (row B35).
+
+        Apply in Application Settings closed the camera's connections and opened new ones,
+        whatever had changed. On the client's V20 (2026-12-20) the new ones were opened just
+        after the video started again, and the camera did not answer them: no gimbal angles and
+        no zoom after an Apply, until the next Connect. A link that gives no angles is still
+        opened again, as before, since that is what an Apply is often pressed for.
+        """
+        cc = getattr(self, "_camera_control_backend", None)
+        primary = getattr(cc, "_primary", cc)
+        if not isinstance(primary, SkydroidCameraControl):
+            return False
+        try:
+            if getattr(self, "_camera_control_key", None) != self._camera_control_settings_key():
+                return False
+            status = primary._adapter.get_status_cached()
+            age_s = time.monotonic() - float(status.updated_mono or 0.0)
+            if not status.supported or age_s > CAMERA_LINK_FRESH_S:
+                return False
+        except Exception:
+            return False
+        self._append_log("Camera control: settings unchanged and the gimbal answers, so its link is kept.")
+        return True
+
     def _set_runtime_camera_control(self) -> None:
         self._stop_camera_control_backend()
+        self._camera_control_key = self._camera_control_settings_key()
         provider = str(self._settings.value("camera/provider", "mavlink") or "mavlink").strip().lower()
         if provider == "siyi":
             host = resolve_siyi_host(self._settings)

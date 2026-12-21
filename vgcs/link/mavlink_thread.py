@@ -49,6 +49,15 @@ _MAV_MSG_ID_RANGEFINDER = int(mav_apm.MAVLINK_MSG_ID_RANGEFINDER)
 # stream request after it (found 2026-10-28).
 _MAV_MSG_ID_MOUNT_ORIENTATION = int(mav_apm.MAVLINK_MSG_ID_MOUNT_ORIENTATION)
 _PROX_STREAM_RESEND_S = 20.0
+# A drone that restarts (a power cycle, or Restart the drone) forgets the
+# telemetry VGCS asked for when it connected: ArduCopter 4.6.2 puts SR1_POSITION
+# and the others back to 0 (simulator, 2026-12-21). Over a radio the link stays
+# open, so nothing asked again, and the height, the place and the battery froze
+# (client log 2026-12-21 13:34: DOOAF used a 0.9 m height for 8 minutes).
+# Heartbeats for this long with no ATTITUDE or position: the drone sends nothing
+# it was asked for, and VGCS asks again, at most once in _TELEMETRY_ASK_AGAIN_S.
+_TELEMETRY_SILENT_S = 3.0
+_TELEMETRY_ASK_AGAIN_S = 10.0
 # About ten seconds of corrections from a base that sends five messages a second.
 _RTCM_QUEUE_MAX = 50
 # Follow Me's speed for Guided (vgcs/app/object_follow.py; the same numbers are in vgcs/app/follow_guide.py, from the
@@ -288,6 +297,13 @@ class MavlinkThread(FenceLinkMixin, QThread):
         self._cmd_queue: deque[tuple[str, object]] = deque()
         self._last_gcs_heartbeat_mono = 0.0
         self._streams_requested = False
+        # The drone's last streamed message (ATTITUDE, GLOBAL_POSITION_INT), the first
+        # heartbeat of a stretch without one, and when the telemetry was last asked for
+        # (_ask_again_if_telemetry_stopped).
+        self._streamed_mono = 0.0
+        self._silent_since_mono: float | None = None
+        self._streams_asked_mono = 0.0
+        self._telemetry_asked_again = False
         # High-rate MAVLink messages must not each queue a GUI slot; dozens/sec stalls the
         # main thread on Windows ("VGCS … Not Responding") while the vehicle streams pose data.
         self._telemetry_last_emit_mono: dict[str, float] = {}
@@ -722,6 +738,10 @@ class MavlinkThread(FenceLinkMixin, QThread):
         self._mission_current_seq = None
         self._detour_seq = None
         self._prox_streams_last_request_mono = 0.0
+        self._streamed_mono = 0.0
+        self._silent_since_mono = None
+        self._streams_asked_mono = 0.0
+        self._telemetry_asked_again = False
         raw = self._connection_string.strip()
 
         # PyMAVLink often expects Windows serial as:
@@ -964,15 +984,9 @@ class MavlinkThread(FenceLinkMixin, QThread):
                 now_req = time.monotonic()
                 if not self._streams_requested:
                     self._streams_requested = True
-                    try:
-                        self._request_telemetry_streams()
-                    except Exception:
-                        pass
-                    # The home the drone holds now (the circle fence is centred on it).
-                    try:
-                        self._send_home_request()
-                    except Exception:
-                        pass
+                    self._ask_for_telemetry(now_req)
+                    self._prox_streams_last_request_mono = now_req
+                elif primary and self._ask_again_if_telemetry_stopped(now_req):
                     self._prox_streams_last_request_mono = now_req
                 elif now_req - float(self._prox_streams_last_request_mono) >= _PROX_STREAM_RESEND_S:
                     try:
@@ -1060,6 +1074,7 @@ class MavlinkThread(FenceLinkMixin, QThread):
                     {"name": name, "value": float(getattr(msg, "value", 0.0) or 0.0)},
                 )
         elif msg_type == "ATTITUDE":
+            self._note_streamed(msg)
             self._emit_telemetry_payload(
                 "ATTITUDE",
                 {
@@ -1069,6 +1084,7 @@ class MavlinkThread(FenceLinkMixin, QThread):
                 },
             )
         elif msg_type == "GLOBAL_POSITION_INT":
+            self._note_streamed(msg)
             vx = float(getattr(msg, "vx", 0) or 0)
             vy = float(getattr(msg, "vy", 0) or 0)
             spd_cm = math.hypot(vx, vy)
@@ -1749,6 +1765,58 @@ class MavlinkThread(FenceLinkMixin, QThread):
                 )
             except Exception:
                 pass
+
+    def _ask_for_telemetry(self, now: float) -> None:
+        """The telemetry VGCS shows, and the home the drone holds now (the circle fence is centred on it)."""
+        self._streams_asked_mono = float(now)
+        try:
+            self._request_telemetry_streams()
+        except Exception:
+            pass
+        try:
+            self._send_home_request()
+        except Exception:
+            pass
+
+    def _note_streamed(self, msg) -> None:
+        """A message the drone streams because VGCS asked for it (ATTITUDE, GLOBAL_POSITION_INT)."""
+        try:
+            if not self._is_primary_source(msg):
+                return
+        except AttributeError:
+            pass  # tests build links bare (__new__), without a target
+        self._streamed_mono = time.monotonic()
+        self._silent_since_mono = None
+        if getattr(self, "_telemetry_asked_again", False):
+            self._telemetry_asked_again = False
+            self.log_line.emit("The drone's telemetry is back.")
+
+    def _ask_again_if_telemetry_stopped(self, now: float) -> bool:
+        """On a heartbeat of the drone: when none of the telemetry VGCS asked for has come for a while, ask again.
+
+        A drone that restarted forgets what it was asked for (_TELEMETRY_SILENT_S). The
+        first heartbeat of a stretch without telemetry only starts the count: a link
+        that was out brings heartbeats and telemetry back together. True when asked.
+        """
+        if now - float(getattr(self, "_streamed_mono", 0.0) or 0.0) < _TELEMETRY_SILENT_S:
+            self._silent_since_mono = None
+            return False
+        since = getattr(self, "_silent_since_mono", None)
+        if since is None:
+            self._silent_since_mono = now
+            return False
+        if now - float(since) < _TELEMETRY_SILENT_S:
+            return False
+        if now - float(getattr(self, "_streams_asked_mono", 0.0) or 0.0) < _TELEMETRY_ASK_AGAIN_S:
+            return False
+        if not getattr(self, "_telemetry_asked_again", False):
+            self._telemetry_asked_again = True
+            self.log_line.emit(
+                f"The drone sends heartbeats but no telemetry for {now - float(since):.0f} s, "
+                "as after a restart: VGCS asks for its telemetry again."
+            )
+        self._ask_for_telemetry(now)
+        return True
 
     def _request_telemetry_streams(self) -> None:
         """Ask the vehicle for telemetry needed by VGCS UI.

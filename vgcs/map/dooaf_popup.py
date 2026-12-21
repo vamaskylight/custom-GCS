@@ -191,6 +191,25 @@ def not_marked_text(heading: str, row: object, kept: str = "", advice: str = "")
     return "\n\n".join(blocks)
 
 
+# A click on the picture that the camera could not turn into an angle (its
+# zoom not known, or its field of view at that zoom not known) is refused
+# before anything is measured. The reason went to the status line only, which
+# is hidden in flight: on the client's V20 every Set TGT and Set HIT click did
+# nothing, with nothing on the screen to say why (their video, 2026-12-21).
+NOT_USED = "NOT USED"
+
+
+def video_click_refused_text(heading: str, reason: str, *, marks: bool = True) -> str:
+    """The window's words for a click on the picture that was refused before it was measured.
+
+    ``marks``: the click was to mark a point (NOT MARKED), else to start
+    something, such as a laser lock or a track (NOT USED).
+    """
+    first = f"{heading}: {NOT_MARKED if marks else NOT_USED}"
+    said = str(reason or "").strip()
+    return f"{first}\n\n{_short_lines(said)}" if said else first
+
+
 def laser_gave_no_point_line(reason: str = "") -> str:
     """Why the laser did not give a point, as one sentence.
 

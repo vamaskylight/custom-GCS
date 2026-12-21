@@ -144,7 +144,11 @@ class WebBridgeMixin:
         if title.startswith("VGCS_CAM_VIDEO_MODE_REQUEST:") or title.startswith("VGCS_CAM_VIDEO_TOGGLE:"):
             try:
                 # Keep fullscreen/swap state; refresh decode without resetting layout to map PiP.
-                self._start_video_preview(reset_swapped=False, force_decode=True)
+                # A live picture is left alone (row B35): the restart cost the client's V20 25 s
+                # without a picture each time the rail went from Photo to Video (2026-12-20).
+                self._start_video_preview(
+                    reset_swapped=False, force_decode=not self._video_picture_is_live()
+                )
             except Exception:
                 pass
             self._run_js("document.title = 'VGCS Map';")
