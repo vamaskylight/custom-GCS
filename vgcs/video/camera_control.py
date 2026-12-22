@@ -620,6 +620,14 @@ class SkydroidCameraControl:
         except Exception:
             return ""
 
+    def control_link_note(self) -> str:
+        """Words for the screen while the camera takes the connection but does not answer (row B35)."""
+        try:
+            text = self._adapter.control_link_note()
+        except Exception:
+            return ""
+        return text if isinstance(text, str) else ""  # a stand-in adapter's mock says nothing
+
     def camera_supports(self, feature: str) -> bool:
         """Whether this camera takes photos ("photo") or records ("record") on its own card.
 
@@ -2124,6 +2132,22 @@ def camera_video_pick_block_reason(control: object | None) -> str:
         return str(fn() or "")
     except Exception:
         return ""
+
+
+def camera_control_link_note(control: object | None) -> str:
+    """Words for the screen while the camera's control link is held by another device, else "".
+
+    Only a backend that can tell implements ``control_link_note`` (the Skydroid TCP camera, the
+    V20, row B35); every other camera says nothing.
+    """
+    fn = getattr(resolve_camera_control_primary(control), "control_link_note", None)
+    if not callable(fn):
+        return ""
+    try:
+        text = fn()
+    except Exception:
+        return ""
+    return text if isinstance(text, str) else ""  # a MagicMock control says nothing
 
 
 def camera_zoom_ui_level(control: object | None) -> float | None:

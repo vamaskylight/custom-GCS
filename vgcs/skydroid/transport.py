@@ -333,10 +333,20 @@ class TopTcpTransport:
     Frames that came before the request go to the frame handler, as the
     listener's do. A lost connection is opened again by the next request or by
     the listener. After a failed try, the next try waits a moment.
+
+    A connection the camera accepts but never answers is opened again after
+    ``_SILENT_REOPEN_S`` (row B35, 2026-12-21). The V20 serves one controller at
+    a time: while the camera app on the RC had it, the client's exe kept an
+    accepted connection that got no answer at all, and only connections opened
+    after the camera was free were served. ``link_state`` tells the screen.
     """
 
     _CONNECT_TIMEOUT_S = 1.0
     _RETRY_GAP_S = 2.0
+    # No frame on an open connection for this long, with this many requests unanswered:
+    # open a new one. Each new connection waits as long again, so it is also the pace.
+    _SILENT_REOPEN_S = 10.0
+    _SILENT_REOPEN_UNANSWERED = 3
 
     def __init__(
         self,
@@ -362,9 +372,43 @@ class TopTcpTransport:
         self._listener: threading.Thread | None = None
         self._on_datagram = None
         self._bind_ip = ""
+        # For the silence watchdog and link_state (row B35). Read without the lock by
+        # link_state, so each is one plain value.
+        self._conn_mono = 0.0  # when the open connection was made
+        self._quiet_since_mono = 0.0  # the last frame, or the first connection while none came since
+        self._answered_ever = False
+        self._unanswered = 0  # requests on the open connection with no reply since its last frame
+        self._connections = 0  # connections made
+        self._silent_reopens = 0
+        self._last_connect_failed = False
 
     def set_datagram_handler(self, handler) -> None:
         self._on_datagram = handler
+
+    @property
+    def connections(self) -> int:
+        """How many connections were made: a new one means a camera that forgot what it was asked."""
+        return self._connections
+
+    def link_state(self) -> dict[str, object]:
+        """What the screen says about the link (row B35). Never waits for the lock, which a
+        request holds while it waits for its reply.
+
+        ``accepts``: the last connection try succeeded. ``silent_s``: seconds with no frame
+        while the camera accepts (0.0 when it answers or does not accept). ``answered_ever``,
+        ``silent_reopens``: as named. ``reopen_s``: the silence after which a new connection is
+        opened.
+        """
+        accepts = self._connections > 0 and not self._last_connect_failed
+        quiet = self._quiet_since_mono
+        silent_s = max(0.0, time.monotonic() - quiet) if accepts and quiet > 0.0 else 0.0
+        return {
+            "accepts": accepts,
+            "silent_s": silent_s,
+            "answered_ever": self._answered_ever,
+            "silent_reopens": self._silent_reopens,
+            "reopen_s": float(self._SILENT_REOPEN_S),
+        }
 
     def set_route_host(self, host: str) -> None:
         """Connect from the NIC used to reach ``host`` (hotspot + camera LAN)."""
@@ -392,6 +436,7 @@ class TopTcpTransport:
             self._listener = None
         with self._lock:
             self._drop()
+            self._quiet_since_mono = 0.0  # a closed link says nothing on the screen
 
     def start_listener(self) -> None:
         if self._listener_running:
@@ -468,6 +513,8 @@ class TopTcpTransport:
                             self._log("RX", reply, target_host, target_port)
                         break
                     last_error = TimeoutError("no reply")
+                    self._unanswered += 1
+                    self._drop_if_silent()
                 except OSError as e:
                     last_error = e
                     self._drop(f"lost ({e})")
@@ -524,12 +571,37 @@ class TopTcpTransport:
             if failed is None:  # said once, until it connects
                 self._log("CONN", f"cannot connect ({e})".encode("ascii", errors="ignore"), host, port)
             self._failed_mono[(host, port)] = time.monotonic()
+            self._last_connect_failed = True
+            self._quiet_since_mono = 0.0  # not "accepted but silent": the camera is not there
             raise
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._sock = sock
         self._peer = (host, port)
         self._failed_mono.pop((host, port), None)
+        now = time.monotonic()
+        self._conn_mono = now
+        self._unanswered = 0
+        self._connections += 1
+        self._last_connect_failed = False
+        if self._quiet_since_mono <= 0.0:  # a silence goes on over a reopen
+            self._quiet_since_mono = now
         self._log("CONN", b"connected", host, port)
+
+    def _drop_if_silent(self) -> None:
+        """Open a new connection when the camera accepted this one but has not answered it
+        (row B35): the V20 serves the first controller only, and serves a connection opened
+        after it is free."""
+        if self._sock is None or self._peer is None:
+            return
+        now = time.monotonic()
+        quiet_s = now - max(self._conn_mono, self._quiet_since_mono)
+        if self._unanswered < self._SILENT_REOPEN_UNANSWERED or quiet_s < self._SILENT_REOPEN_S:
+            return
+        self._silent_reopens += 1
+        self._drop(
+            f"no answer for {quiet_s:.0f} s on an accepted connection (another device may hold the camera), "
+            "connecting again"
+        )
 
     def _drop(self, why: str = "") -> None:
         sock, self._sock = self._sock, None
@@ -557,6 +629,10 @@ class TopTcpTransport:
             if not data:
                 raise ConnectionError("closed by the camera")
             frames, self._rest = split_top_frames(self._rest + data)
+            if frames:
+                self._quiet_since_mono = time.monotonic()
+                self._answered_ever = True
+                self._unanswered = 0
             self._frames.extend(frames)
             self._sock.settimeout(0.0)  # take the rest of what is there, without waiting
 

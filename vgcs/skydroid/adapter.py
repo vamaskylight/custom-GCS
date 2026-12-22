@@ -155,6 +155,10 @@ _DZM_POLL_TIMEOUT_S = 0.25
 _DZM_POLL_AFTER_CMD_S = 0.35
 # A reported step older than this no longer vouches for where the zoom is.
 _DZM_STEP_FRESH_S = 10.0
+# A TCP camera (the V20) that takes the connection but has not answered for this long gets a
+# notice on the screen (row B35): it serves one controller at a time. A camera that answers
+# does so within half a second (its own poll pace), so this leaves no doubt.
+_HELD_NOTICE_S = 6.0
 # Lens-pulse cameras (the C20, task AN): the lens stops this long after the last zoom click (as a
 # tap in the app; VGCS's zoom buttons do not repeat while held), and "1x" zooms out this long before
 # the lens counts as wide open (it does not say).
@@ -384,6 +388,8 @@ class SkydroidTopUdpAdapter:
         self._probe_finished = threading.Event()
         self._probe_finished.set()
         self._gaa_enabled = False
+        self._gaa_connection = 0  # the TCP connection GAA was asked on (a new one forgets it)
+        self._held_since_mono = 0.0  # when the log said "does not answer this PC" (row B35), else 0
         self._min_dt = 1.0 / max(1.0, float(rate_limit_hz))
         self._last_send_mono = 0.0
         self._laser_range_m: float | None = None
@@ -3827,6 +3833,58 @@ class SkydroidTopUdpAdapter:
         with self._status_lock:
             return bool(self._status.supported)
 
+    def control_link_note(self) -> str:
+        """Words for the screen while a TCP camera takes this PC's connection but does not answer
+        it (row B35), else "".
+
+        The client's V20, 2026-12-21: with the camera app on the RC connected first, the exe's
+        connections were accepted and never answered (no angles, no torch, no zoom), and nothing
+        on the screen said why. The V20 serves one controller at a time. The transport opens a
+        new connection after a silence, and the camera serves one opened after it is free.
+        """
+        if not self._one_address():
+            return ""
+        try:
+            state = self._transport.link_state()
+            silent_s = float(state.get("silent_s") or 0.0)
+            reopen_s = float(state.get("reopen_s") or 0.0)
+        except Exception:
+            return ""
+        if not state.get("accepts") or silent_s < _HELD_NOTICE_S:
+            return ""
+        name = "The V20" if self._profile.zoom_model == "c20_port" else "The camera"
+        return (
+            f"{name} takes this PC's connection but has not answered for {int(silent_s)} s. "
+            "It serves one controller at a time, so another device, such as the camera app on the RC, "
+            f"may have it. Close that app. VGCS connects again every {int(round(reopen_s))} s."
+        )
+
+    def _watch_control_link(self) -> None:
+        """Say in the log when the camera stops and starts answering this PC (row B35), once each."""
+        note = self.control_link_note()
+        held_since = float(getattr(self, "_held_since_mono", 0.0) or 0.0)
+        host, port = self._transport._host, self._transport._port
+        if note and held_since <= 0.0:
+            try:
+                silent_s = float(self._transport.link_state().get("silent_s") or 0.0)
+            except Exception:
+                silent_s = 0.0
+            self._held_since_mono = time.monotonic() - silent_s
+            print(f"[VGCS:skydroid] gimbal port {host}:{port}: {note}")
+        elif not note and held_since > 0.0:
+            self._held_since_mono = 0.0
+            try:
+                state = self._transport.link_state()
+            except Exception:
+                state = {}
+            took_s = time.monotonic() - held_since
+            if state.get("accepts"):
+                print(f"[VGCS:skydroid] gimbal port {host}:{port}: answers this PC again, after {took_s:.0f} s "
+                      f"({int(state.get('silent_reopens') or 0)} new connections so far)")
+            else:
+                print(f"[VGCS:skydroid] gimbal port {host}:{port}: no longer takes a connection "
+                      f"(after {took_s:.0f} s without an answer)")
+
     def get_status_cached(self) -> GimbalStatus:
         with self._status_lock:
             return self._status
@@ -4604,9 +4662,18 @@ class SkydroidTopUdpAdapter:
                         return self._status
         return None
 
+    def _tcp_connections(self) -> int:
+        """How many connections a TCP camera's link has made (0 over UDP)."""
+        transport = self._transport
+        return int(transport.connections) if isinstance(transport, TopTcpTransport) else 0
+
     def _poll_host_once(self, host: str) -> bool:
         self._transport.set_route_host(host)
         self._transport._host = host
+        if self._gaa_enabled and self._tcp_connections() != getattr(self, "_gaa_connection", 0):
+            # A new TCP connection (the camera dropped the old one, or it got no answer, row B35):
+            # ask the stream again, as the app does on every connection.
+            self._gaa_enabled = False
         if not self._gaa_enabled:
             try:
                 self._transport.send_and_receive(
@@ -4616,6 +4683,7 @@ class SkydroidTopUdpAdapter:
                     timeout_s=_PROBE_TIMEOUT_S,
                 )
                 self._gaa_enabled = True
+                self._gaa_connection = self._tcp_connections()
             except Exception:
                 pass
         for status_cmd in self._profile.status_commands:
@@ -5013,6 +5081,10 @@ class SkydroidTopUdpAdapter:
             except Exception:
                 pass
             self._c20_ask_if_due()
+            try:
+                self._watch_control_link()
+            except Exception:
+                pass
             interval = 1.0 if not self.gimbal_telemetry_ok() else 0.5
             time.sleep(interval)
 

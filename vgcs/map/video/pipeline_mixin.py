@@ -28,7 +28,7 @@ from vgcs.map.video.settings_keys import (
     KEY_VIDEO_THERMAL_PALETTE,
 )
 from vgcs.video import thermal_palette
-from vgcs.video.camera_control import resolve_camera_control_primary
+from vgcs.video.camera_control import camera_control_link_note, resolve_camera_control_primary
 from vgcs.video.pipeline import (
     HAS_MULTIMEDIA,
     VideoFrame,
@@ -959,6 +959,7 @@ class VideoPipelineMixin:
         the operator could not tell whether a click on the picture would be taken.
         """
         self._sync_native_video_zoom_label()  # catches its own errors
+        self._sync_camera_link_notice()  # catches its own errors
         age = self._video_picture_age_s()
         if age is None or age < video_stale_notice_s():
             self._hide_video_live_notice()
@@ -1019,6 +1020,59 @@ class VideoPipelineMixin:
 
     def _hide_video_live_notice(self) -> None:
         note = getattr(self, "_video_live_notice", None)
+        if note is not None and note.isVisible():
+            note.hide()
+
+    def _sync_camera_link_notice(self) -> None:
+        """Say on the picture when the camera takes VGCS's connection but does not answer it (row B35).
+
+        The client's V20, 2026-12-21: with the camera app on the RC connected first, the gimbal
+        pad, the torch and DOOAF did nothing in the exe, and nothing said why. The V20 serves one
+        controller at a time; the camera control says so (``control_link_note``) and the words go
+        here, at the foot of the picture (the not-live notice is in the middle, the recording
+        banners at the top).
+        """
+        try:
+            text = camera_control_link_note(getattr(self, "_camera_control", None))
+            lab = getattr(self, "_native_video_preview", None)
+            if not text or lab is None or not lab.isVisible():
+                self._hide_camera_link_notice()
+                return
+            self._show_camera_link_notice(lab, text)
+        except Exception:
+            pass
+
+    def _show_camera_link_notice(self, lab: QLabel, text: str) -> None:
+        note = getattr(self, "_camera_link_notice", None)
+        if note is None:
+            note = QLabel(lab)
+            note.setObjectName("videoCameraLinkNotice")
+            note.setWordWrap(True)
+            note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            # Clicks on the picture (swap, split, tap to lock) go on as before.
+            note.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            note.setStyleSheet(
+                "QLabel#videoCameraLinkNotice {"
+                "background: rgba(150, 92, 0, 0.88);"
+                "color: #ffffff;"
+                "font: 600 12px \"Segoe UI\", Arial, sans-serif;"
+                "border-radius: 6px;"
+                "padding: 4px 8px;"
+                "}"
+            )
+            self._camera_link_notice = note
+        if note.text() != text:
+            note.setText(text)
+        margin = 8
+        width = max(80, min(560, lab.width() - 2 * margin))
+        note.setFixedWidth(width)
+        note.adjustSize()
+        note.move((lab.width() - width) // 2, max(margin, lab.height() - note.height() - margin))
+        note.show()
+        note.raise_()  # above the marks and reticles of the overlay layer
+
+    def _hide_camera_link_notice(self) -> None:
+        note = getattr(self, "_camera_link_notice", None)
         if note is not None and note.isVisible():
             note.hide()
 
@@ -1238,6 +1292,7 @@ class VideoPipelineMixin:
         if t_notice is not None and t_notice.isActive():
             t_notice.stop()
         self._hide_video_live_notice()
+        self._hide_camera_link_notice()
         try:
             self._native_video_preview.hide()
             self._native_minimap_wrap.hide()
